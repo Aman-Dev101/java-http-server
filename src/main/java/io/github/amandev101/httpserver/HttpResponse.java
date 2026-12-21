@@ -64,6 +64,9 @@ public final class HttpResponse {
     }
 
     public HttpStatus status() { return status; }
+    public String getHeader(String name) { return headers.get(name); }
+
+    public byte[] bodyBytes() { return body.clone(); }
 
     // ---------- writing ----------
 
