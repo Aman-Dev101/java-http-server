@@ -1,0 +1,208 @@
+package io.github.amandev101.httpserver;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.util.Objects;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * The server. The ONLY thing that differs between concurrency models is how an accepted
+ * connection is handed to a thread (see dispatch):
+ *
+ *   SINGLE  - handled right on the accept thread: one connection at a time (the baseline)
+ *   POOL    - fixed number of worker threads + BOUNDED queue; when both are full the
+ *             connection is rejected immediately with 503 (backpressure)
+ *   VIRTUAL - one Java 21 virtual thread per connection (cheap, but unbounded)
+ */
+public final class HttpServer implements AutoCloseable {
+
+    public enum Model { SINGLE, POOL, VIRTUAL }
+
+    public record Config(int port, Model model, int poolSize, int queueCapacity, int readTimeoutMillis) {
+        public Config {
+            if (port < 0 || port > 65_535) throw new IllegalArgumentException("port must be 0-65535");
+            Objects.requireNonNull(model, "model");
+            if (poolSize < 1) throw new IllegalArgumentException("threads must be >= 1");
+            if (queueCapacity < 1) throw new IllegalArgumentException("queue must be >= 1");
+            if (readTimeoutMillis < 1) throw new IllegalArgumentException("timeout must be >= 1");
+        }
+
+        public static Config defaults() {
+            return new Config(8080, Model.POOL, 16, 64, 5_000);
+        }
+    }
+
+    private static final System.Logger LOG = System.getLogger(HttpServer.class.getName());
+    private static final int LINGER_MILLIS = 200;
+    private static final int MAX_LINGER_BYTES = 16 * 1024;
+
+    private final Config config;
+    private final Router router;
+    private final HttpRequestParser parser = new HttpRequestParser(); // stateless, thread-safe
+    private final ServerSocket serverSocket;
+    private final ExecutorService executor; // null for SINGLE
+    private volatile boolean running = true;
+
+    public HttpServer(Config config, Router router) throws IOException {
+        this.config = config;
+        this.router = router;
+        this.serverSocket = new ServerSocket(config.port());
+        this.executor = switch (config.model()) {
+            case SINGLE -> null;
+            case POOL -> new ThreadPoolExecutor(
+                    config.poolSize(), config.poolSize(),
+                    0L, TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<>(config.queueCapacity()), // bounded on purpose
+                    namedThreads("worker-"),
+                    new ThreadPoolExecutor.AbortPolicy());            // full -> RejectedExecutionException
+            case VIRTUAL -> Executors.newVirtualThreadPerTaskExecutor();
+        };
+    }
+
+    public int getPort() {
+        return serverSocket.getLocalPort();
+    }
+
+    /** Runs the accept loop on the calling thread until close() is called. */
+    public void serve() {
+        while (running) {
+            Socket client;
+            try {
+                client = serverSocket.accept();
+            } catch (IOException e) {
+                if (!running) {
+                    return; // closed on purpose
+                }
+                LOG.log(System.Logger.Level.ERROR, "accept failed: " + e.getMessage());
+                pause();
+                continue;
+            }
+            dispatch(client);
+        }
+    }
+
+    private void dispatch(Socket client) {
+        if (executor == null) {
+            handleConnection(client); // SINGLE
+            return;
+        }
+        try {
+            executor.execute(() -> handleConnection(client));
+        } catch (RejectedExecutionException overloaded) {
+            // Never block the accept loop. The rejection (write 503 + lingering close)
+            // runs on a cheap virtual thread so we keep accepting at full speed.
+            Thread.startVirtualThread(() -> rejectOverloaded(client));
+        }
+    }
+
+    private void handleConnection(Socket client) {
+        try (client) {
+            client.setTcpNoDelay(true);
+            client.setSoTimeout(config.readTimeoutMillis());
+            InputStream in = new BufferedInputStream(client.getInputStream());
+            // Buffered so headers + body leave in ONE TCP write (avoids Nagle/delayed-ACK stalls).
+            OutputStream out = new BufferedOutputStream(client.getOutputStream());
+
+            HttpRequest request;
+            try {
+                request = parser.parse(in);
+            } catch (HttpParseException e) {
+                respondAndLinger(client, out, HttpResponse.error(e.getStatus()));
+                return;
+            } catch (SocketTimeoutException e) {
+                respondAndLinger(client, out, HttpResponse.error(HttpStatus.REQUEST_TIMEOUT));
+                return;
+            }
+            if (request == null) {
+                return; // client connected and left without sending anything
+            }
+
+            HttpResponse response;
+            try {
+                response = router.route(request);
+            } catch (Exception e) {
+                LOG.log(System.Logger.Level.ERROR,
+                        "Handler failed for " + request.method() + " " + request.path(), e);
+                response = HttpResponse.error(HttpStatus.INTERNAL_SERVER_ERROR);
+            }
+            response.writeTo(out, false, !request.method().equals("HEAD"));
+        } catch (IOException e) {
+            // client disconnected or reset the connection: nothing useful to do
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.ERROR, "Unexpected error in connection handler", e);
+        }
+    }
+
+    private void rejectOverloaded(Socket client) {
+        try (client) {
+            HttpResponse.error(HttpStatus.SERVICE_UNAVAILABLE)
+                    .header("Retry-After", "1")
+                    .writeTo(new BufferedOutputStream(client.getOutputStream()), false, true);
+            lingeringClose(client);
+        } catch (IOException ignored) {
+            // client already gone
+        }
+    }
+
+    private void respondAndLinger(Socket client, OutputStream out, HttpResponse response) throws IOException {
+        response.writeTo(out, false, true);
+        lingeringClose(client);
+    }
+
+    /**
+     * Closing a socket that still has unread incoming data makes TCP send a RST, and a RST can
+     * make the client throw away the response we just wrote. So: send our FIN first, then read
+     * (and discard) whatever the client still sends, briefly, then close. nginx calls this
+     * "lingering close".
+     */
+    private static void lingeringClose(Socket client) {
+        try {
+            client.shutdownOutput();
+            client.setSoTimeout(LINGER_MILLIS);
+            InputStream in = client.getInputStream();
+            byte[] sink = new byte[1024];
+            int total = 0;
+            int n;
+            while (total < MAX_LINGER_BYTES && (n = in.read(sink)) != -1) {
+                total += n;
+            }
+        } catch (IOException ignored) {
+            // timeout or reset: we are closing anyway
+        }
+    }
+
+    private static ThreadFactory namedThreads(String prefix) {
+        AtomicInteger counter = new AtomicInteger();
+        return runnable -> new Thread(runnable, prefix + counter.incrementAndGet());
+    }
+
+    private static void pause() {
+        try {
+            Thread.sleep(50);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        running = false;
+        serverSocket.close();
+        if (executor != null) {
+            executor.shutdown(); // Phase 4 upgrades this to a graceful drain
+        }
+    }
+}
