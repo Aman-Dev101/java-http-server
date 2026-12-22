@@ -27,7 +27,7 @@ Options: `--port --model=single|pool|virtual --threads --queue --timeout --root 
 Endpoints: `GET /hello`, `POST /echo`, `GET /health`, `GET /slow?ms=`, `GET /metrics`
 
 ## Benchmarks
-k6, 50 users, no connection reuse, median of 3 runs, load generator on the same machine ([CPU, RAM], Windows).
+k6, 50 users, no connection reuse, median of 3 runs, load generator on the same machine ([CPU: 12th Gen Intel(R) Core(TM) i3-1215U (6 Cores, 8 Threads),RAM: 7.69 GB],OS: Microsoft Windows 11 Home Single Language).
 
 `/slow?ms=100` (simulated blocking call):
 
