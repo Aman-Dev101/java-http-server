@@ -67,6 +67,7 @@ public final class HttpServer implements AutoCloseable {
     private final Set<Socket> open = ConcurrentHashMap.newKeySet();
     private final Set<Socket> idle = ConcurrentHashMap.newKeySet();
         private final Metrics metrics = new Metrics();
+            private volatile boolean accessLog;
 
     public HttpServer(Config config, Router router) throws IOException {
         this.config = config;
@@ -104,6 +105,9 @@ public final class HttpServer implements AutoCloseable {
             }
             dispatch(client);
         }
+    }
+        public void enableAccessLog() {
+        accessLog = true;
     }
         public String metricsJson() {
         int queueDepth = executor instanceof ThreadPoolExecutor pool ? pool.getQueue().size() : 0;
@@ -165,6 +169,11 @@ public final class HttpServer implements AutoCloseable {
                 boolean keepAlive = request.keepAlive() && mayKeepAlive(served);
                 response.writeTo(out, keepAlive, !request.method().equals("HEAD"));
                                 metrics.recordRequest(System.nanoTime() - start);
+                                                if (accessLog) {
+                    // strip line breaks so a request can't forge log lines
+                    LOG.log(System.Logger.Level.INFO, request.method() + " "
+                            + request.path().replaceAll("[\\r\\n]", "_") + " " + response.status().code());
+                }
                 if (!keepAlive) {
                     if (in.available() > 0) {
                         lingeringClose(client);
