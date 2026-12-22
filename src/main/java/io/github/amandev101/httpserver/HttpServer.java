@@ -66,6 +66,7 @@ public final class HttpServer implements AutoCloseable {
     private volatile boolean running = true;
     private final Set<Socket> open = ConcurrentHashMap.newKeySet();
     private final Set<Socket> idle = ConcurrentHashMap.newKeySet();
+        private final Metrics metrics = new Metrics();
 
     public HttpServer(Config config, Router router) throws IOException {
         this.config = config;
@@ -104,6 +105,10 @@ public final class HttpServer implements AutoCloseable {
             dispatch(client);
         }
     }
+        public String metricsJson() {
+        int queueDepth = executor instanceof ThreadPoolExecutor pool ? pool.getQueue().size() : 0;
+        return metrics.toJson(open.size(), queueDepth);
+    }
 
     private void dispatch(Socket client) {
         open.add(client);
@@ -114,7 +119,9 @@ public final class HttpServer implements AutoCloseable {
         try {
             executor.execute(() -> handleConnection(client));
         } catch (RejectedExecutionException overloaded) {
+
             open.remove(client);
+                        metrics.recordRejected();
             Thread.startVirtualThread(() -> rejectOverloaded(client));
         }
     }
@@ -145,7 +152,7 @@ public final class HttpServer implements AutoCloseable {
                 if (request == null) {
                     return;
                 }
-
+                   long start = System.nanoTime();
                 HttpResponse response;
                 try {
                     response = router.route(request);
@@ -157,6 +164,7 @@ public final class HttpServer implements AutoCloseable {
                 served++;
                 boolean keepAlive = request.keepAlive() && mayKeepAlive(served);
                 response.writeTo(out, keepAlive, !request.method().equals("HEAD"));
+                                metrics.recordRequest(System.nanoTime() - start);
                 if (!keepAlive) {
                     if (in.available() > 0) {
                         lingeringClose(client);

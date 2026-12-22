@@ -67,7 +67,9 @@ public final class Main {
             return;
         }
 
-        try (HttpServer server = new HttpServer(config, buildRouter(root))) {
+              Router router = buildRouter(root);
+        try (HttpServer server = new HttpServer(config, router)) {
+            router.get("/metrics", req -> HttpResponse.json(HttpStatus.OK, server.metricsJson())); {
             System.out.printf("java-http-server on http://localhost:%d  model=%s threads=%d queue=%d root=%s%n",
                     server.getPort(), config.model(), config.poolSize(), config.queueCapacity(), root.toAbsolutePath());
                         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -80,6 +82,7 @@ public final class Main {
                 }
             }));
             server.serve();
+            }
         }
     }
 
