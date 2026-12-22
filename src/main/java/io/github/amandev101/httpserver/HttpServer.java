@@ -72,7 +72,7 @@ public final class HttpServer implements AutoCloseable {
     public HttpServer(Config config, Router router) throws IOException {
         this.config = config;
         this.router = router;
-        this.serverSocket = new ServerSocket(config.port());
+                this.serverSocket = new ServerSocket(config.port(), 1024); // larger accept backlog
         this.executor = switch (config.model()) {
             case SINGLE -> null;
             case POOL -> new ThreadPoolExecutor(
