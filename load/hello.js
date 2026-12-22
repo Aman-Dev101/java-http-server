@@ -8,6 +8,6 @@ export const options = {
 };
 
 export default function () {
-  const res = http.get('http://127.0.0.1:8080/hello');
+    const res = http.get(`http://127.0.0.1:8080${__ENV.TARGET || '/hello'}`);
   check(res, { 'status is 200': (r) => r.status === 200 });
 }
