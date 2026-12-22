@@ -70,6 +70,15 @@ public final class Main {
         try (HttpServer server = new HttpServer(config, buildRouter(root))) {
             System.out.printf("java-http-server on http://localhost:%d  model=%s threads=%d queue=%d root=%s%n",
                     server.getPort(), config.model(), config.poolSize(), config.queueCapacity(), root.toAbsolutePath());
+                        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                System.out.println("Shutting down...");
+                try {
+                    server.close();
+                    System.out.println("Stopped.");
+                } catch (IOException e) {
+                    System.err.println("Shutdown failed: " + e.getMessage());
+                }
+            }));
             server.serve();
         }
     }

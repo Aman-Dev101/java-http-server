@@ -159,4 +159,21 @@ class HttpServerTest {
             assertFalse(response.contains("408"));
         }
     }
+        @Test
+    @Timeout(15)
+    void shutdownLetsInFlightRequestsFinish() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        Router router = new Router().get("/work", req -> {
+            started.countDown();
+            Thread.sleep(500);
+            return HttpResponse.text(HttpStatus.OK, "finished");
+        });
+        int port = start(new HttpServer.Config(0, HttpServer.Model.POOL, 2, 4, 3_000), router);
+        try (Socket socket = new Socket("localhost", port)) {
+            send(socket, "GET /work HTTP/1.1\r\n\r\n");
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            server.close();
+            assertTrue(readAll(socket).endsWith("finished"));
+        }
+    }
 }
