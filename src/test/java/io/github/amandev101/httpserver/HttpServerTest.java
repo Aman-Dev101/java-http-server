@@ -128,4 +128,33 @@ class HttpServerTest {
             assertTrue(readAll(second).startsWith("HTTP/1.1 200"));
         }
     }
+        @Test
+    @Timeout(15)
+    void oneConnectionServesRequestsUpToTheLimit() throws Exception {
+        int port = start(new HttpServer.Config(0, HttpServer.Model.POOL, 2, 4, 3_000, 3_000, 2),
+                Main.buildRouter(site));
+        try (Socket socket = new Socket("localhost", port)) {
+            socket.getOutputStream().write(
+                    "GET /hello HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\n\r\n"
+                            .getBytes(StandardCharsets.ISO_8859_1));
+            String both = readAll(socket);
+            assertTrue(both.contains("Connection: keep-alive"));
+            assertTrue(both.contains("Connection: close"));
+            assertTrue(both.endsWith("{\"status\":\"UP\"}"));
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void idleConnectionIsClosedWithoutError() throws Exception {
+        int port = start(new HttpServer.Config(0, HttpServer.Model.VIRTUAL, 1, 1, 3_000, 200, 100),
+                Main.buildRouter(site));
+        try (Socket socket = new Socket("localhost", port)) {
+            socket.getOutputStream().write("GET /hello HTTP/1.1\r\n\r\n"
+                    .getBytes(StandardCharsets.ISO_8859_1));
+            String response = readAll(socket);
+            assertTrue(response.startsWith("HTTP/1.1 200"));
+            assertFalse(response.contains("408"));
+        }
+    }
 }
