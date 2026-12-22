@@ -47,7 +47,8 @@ class HttpServerTest {
     }
 
     private static void send(Socket socket, String request) throws IOException {
-        socket.getOutputStream().write(request.getBytes(StandardCharsets.ISO_8859_1));
+        socket.getOutputStream().write(request.replaceFirst("\r\n", "\r\nConnection: close\r\n")
+                .getBytes(StandardCharsets.ISO_8859_1));
         socket.getOutputStream().flush();
     }
 

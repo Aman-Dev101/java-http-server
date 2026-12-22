@@ -115,45 +115,79 @@ public final class HttpServer implements AutoCloseable {
             Thread.startVirtualThread(() -> rejectOverloaded(client));
         }
     }
-
     private void handleConnection(Socket client) {
         try (client) {
             client.setTcpNoDelay(true);
-            client.setSoTimeout(config.readTimeoutMillis());
-            InputStream in = new BufferedInputStream(client.getInputStream());
-            // Buffered so headers + body leave in ONE TCP write (avoids Nagle/delayed-ACK stalls).
+            BufferedInputStream in = new BufferedInputStream(client.getInputStream());
             OutputStream out = new BufferedOutputStream(client.getOutputStream());
 
-            HttpRequest request;
-            try {
-                request = parser.parse(in);
-            } catch (HttpParseException e) {
-                respondAndLinger(client, out, HttpResponse.error(e.getStatus()));
-                return;
-            } catch (SocketTimeoutException e) {
-                respondAndLinger(client, out, HttpResponse.error(HttpStatus.REQUEST_TIMEOUT));
-                return;
-            }
-            if (request == null) {
-                return; // client connected and left without sending anything
-            }
+            int served = 0;
+            while (true) {
+                if (served > 0 && !awaitNextRequest(client, in)) {
+                    return;
+                }
+                client.setSoTimeout(config.readTimeoutMillis());
 
-            HttpResponse response;
-            try {
-                response = router.route(request);
-            } catch (Exception e) {
-                LOG.log(System.Logger.Level.ERROR,
-                        "Handler failed for " + request.method() + " " + request.path(), e);
-                response = HttpResponse.error(HttpStatus.INTERNAL_SERVER_ERROR);
+                HttpRequest request;
+                try {
+                    request = parser.parse(in);
+                } catch (HttpParseException e) {
+                    respondAndLinger(client, out, HttpResponse.error(e.getStatus()));
+                    return;
+                } catch (SocketTimeoutException e) {
+                    respondAndLinger(client, out, HttpResponse.error(HttpStatus.REQUEST_TIMEOUT));
+                    return;
+                }
+                if (request == null) {
+                    return;
+                }
+
+                HttpResponse response;
+                try {
+                    response = router.route(request);
+                } catch (Exception e) {
+                    LOG.log(System.Logger.Level.ERROR,
+                            "Handler failed for " + request.method() + " " + request.path(), e);
+                    response = HttpResponse.error(HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+                served++;
+                boolean keepAlive = request.keepAlive() && mayKeepAlive(served);
+                response.writeTo(out, keepAlive, !request.method().equals("HEAD"));
+                if (!keepAlive) {
+                    if (in.available() > 0) {
+                        lingeringClose(client);
+                    }
+                    return;
+                }
             }
-            response.writeTo(out, false, !request.method().equals("HEAD"));
         } catch (IOException e) {
-            // client disconnected or reset the connection: nothing useful to do
+            // client disconnected: nothing to do
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.ERROR, "Unexpected error in connection handler", e);
         }
     }
 
+    /** Waits for the next request; false means close the idle connection. */
+    private boolean awaitNextRequest(Socket client, BufferedInputStream in) throws IOException {
+        try {
+            client.setSoTimeout(config.idleTimeoutMillis());
+            in.mark(1);
+            if (in.read() == -1) {
+                return false;
+            }
+            in.reset();
+            return true;
+        } catch (SocketTimeoutException e) {
+            return false;
+        }
+    }
+
+    private boolean mayKeepAlive(int served) {
+        if (!running || served >= config.maxRequestsPerConnection() || executor == null) {
+            return false;
+        }
+        return !(executor instanceof ThreadPoolExecutor pool) || pool.getQueue().isEmpty();
+    }
     private void rejectOverloaded(Socket client) {
         try (client) {
             HttpResponse.error(HttpStatus.SERVICE_UNAVAILABLE)
