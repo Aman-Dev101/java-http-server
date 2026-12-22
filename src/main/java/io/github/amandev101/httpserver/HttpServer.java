@@ -31,19 +31,27 @@ public final class HttpServer implements AutoCloseable {
 
     public enum Model { SINGLE, POOL, VIRTUAL }
 
-    public record Config(int port, Model model, int poolSize, int queueCapacity, int readTimeoutMillis) {
+     public record Config(int port, Model model, int poolSize, int queueCapacity, int readTimeoutMillis,
+                         int idleTimeoutMillis, int maxRequestsPerConnection) {
         public Config {
             if (port < 0 || port > 65_535) throw new IllegalArgumentException("port must be 0-65535");
             Objects.requireNonNull(model, "model");
             if (poolSize < 1) throw new IllegalArgumentException("threads must be >= 1");
             if (queueCapacity < 1) throw new IllegalArgumentException("queue must be >= 1");
             if (readTimeoutMillis < 1) throw new IllegalArgumentException("timeout must be >= 1");
+            if (idleTimeoutMillis < 1) throw new IllegalArgumentException("idle must be >= 1");
+            if (maxRequestsPerConnection < 1) throw new IllegalArgumentException("max requests must be >= 1");
+        }
+
+        public Config(int port, Model model, int poolSize, int queueCapacity, int readTimeoutMillis) {
+            this(port, model, poolSize, queueCapacity, readTimeoutMillis, readTimeoutMillis, 100);
         }
 
         public static Config defaults() {
             return new Config(8080, Model.POOL, 16, 64, 5_000);
         }
     }
+   
 
     private static final System.Logger LOG = System.getLogger(HttpServer.class.getName());
     private static final int LINGER_MILLIS = 200;
