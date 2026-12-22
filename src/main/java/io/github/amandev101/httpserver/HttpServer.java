@@ -9,7 +9,9 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -31,7 +33,7 @@ public final class HttpServer implements AutoCloseable {
 
     public enum Model { SINGLE, POOL, VIRTUAL }
 
-     public record Config(int port, Model model, int poolSize, int queueCapacity, int readTimeoutMillis,
+    public record Config(int port, Model model, int poolSize, int queueCapacity, int readTimeoutMillis,
                          int idleTimeoutMillis, int maxRequestsPerConnection) {
         public Config {
             if (port < 0 || port > 65_535) throw new IllegalArgumentException("port must be 0-65535");
@@ -51,7 +53,6 @@ public final class HttpServer implements AutoCloseable {
             return new Config(8080, Model.POOL, 16, 64, 5_000);
         }
     }
-   
 
     private static final System.Logger LOG = System.getLogger(HttpServer.class.getName());
     private static final int LINGER_MILLIS = 200;
@@ -63,6 +64,8 @@ public final class HttpServer implements AutoCloseable {
     private final ServerSocket serverSocket;
     private final ExecutorService executor; // null for SINGLE
     private volatile boolean running = true;
+    private final Set<Socket> open = ConcurrentHashMap.newKeySet();
+    private final Set<Socket> idle = ConcurrentHashMap.newKeySet();
 
     public HttpServer(Config config, Router router) throws IOException {
         this.config = config;
@@ -103,18 +106,19 @@ public final class HttpServer implements AutoCloseable {
     }
 
     private void dispatch(Socket client) {
+        open.add(client);
         if (executor == null) {
-            handleConnection(client); // SINGLE
+            handleConnection(client);
             return;
         }
         try {
             executor.execute(() -> handleConnection(client));
         } catch (RejectedExecutionException overloaded) {
-            // Never block the accept loop. The rejection (write 503 + lingering close)
-            // runs on a cheap virtual thread so we keep accepting at full speed.
+            open.remove(client);
             Thread.startVirtualThread(() -> rejectOverloaded(client));
         }
     }
+
     private void handleConnection(Socket client) {
         try (client) {
             client.setTcpNoDelay(true);
@@ -164,12 +168,18 @@ public final class HttpServer implements AutoCloseable {
             // client disconnected: nothing to do
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.ERROR, "Unexpected error in connection handler", e);
+        } finally {
+            open.remove(client);
         }
     }
 
     /** Waits for the next request; false means close the idle connection. */
     private boolean awaitNextRequest(Socket client, BufferedInputStream in) throws IOException {
+        idle.add(client);
         try {
+            if (!running && in.available() == 0) {
+                return false;
+            }
             client.setSoTimeout(config.idleTimeoutMillis());
             in.mark(1);
             if (in.read() == -1) {
@@ -179,6 +189,8 @@ public final class HttpServer implements AutoCloseable {
             return true;
         } catch (SocketTimeoutException e) {
             return false;
+        } finally {
+            idle.remove(client);
         }
     }
 
@@ -188,6 +200,7 @@ public final class HttpServer implements AutoCloseable {
         }
         return !(executor instanceof ThreadPoolExecutor pool) || pool.getQueue().isEmpty();
     }
+
     private void rejectOverloaded(Socket client) {
         try (client) {
             HttpResponse.error(HttpStatus.SERVICE_UNAVAILABLE)
@@ -241,10 +254,36 @@ public final class HttpServer implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        shutdown(10_000);
+    }
+
+    /** Stop accepting, let in-flight requests finish, then force-close the rest. */
+    public synchronized void shutdown(long graceMillis) throws IOException {
         running = false;
         serverSocket.close();
+        for (Socket socket : idle) {
+            try {
+                socket.shutdownInput();
+            } catch (IOException ignored) {
+                // already closed
+            }
+        }
         if (executor != null) {
-            executor.shutdown(); // Phase 4 upgrades this to a graceful drain
+            executor.shutdown();
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(graceMillis);
+        while (!open.isEmpty() && System.nanoTime() < deadline) {
+            pause();
+        }
+        for (Socket socket : open) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // already closed
+            }
+        }
+        if (executor != null) {
+            executor.shutdownNow();
         }
     }
 }
