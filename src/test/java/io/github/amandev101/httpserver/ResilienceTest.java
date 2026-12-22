@@ -95,4 +95,18 @@ class ResilienceTest {
             assertTrue(readAll(socket).endsWith("finished"));
         }
     }
+        @Test
+    @Timeout(20)
+    void tricklingClientIsCutOffByRequestDeadline() throws Exception {
+        try (HttpServer server = start(new HttpServer.Config(0, HttpServer.Model.POOL, 1, 4, 500),
+                workRouter(new CountDownLatch(1), 0));
+             Socket slow = open(server, "GET /work HTTP/1.1\r\nX-Slow: ")) {
+            for (int i = 0; i < 30 && slow.getInputStream().available() == 0; i++) {
+                Thread.sleep(100);
+                slow.getOutputStream().write('a');
+            }
+            assertTrue(slow.getInputStream().available() > 0, "server never gave up");
+            assertTrue(readAll(slow).startsWith("HTTP/1.1 408"));
+        }
+    }
 }

@@ -133,15 +133,18 @@ public final class HttpServer implements AutoCloseable {
     private void handleConnection(Socket client) {
         try (client) {
             client.setTcpNoDelay(true);
-            BufferedInputStream in = new BufferedInputStream(client.getInputStream());
-            OutputStream out = new BufferedOutputStream(client.getOutputStream());
+            DeadlineInputStream timed = new DeadlineInputStream(client.getInputStream());
+            BufferedInputStream in = new BufferedInputStream(timed);
+                        OutputStream out = new BufferedOutputStream(client.getOutputStream());
 
             int served = 0;
             while (true) {
+                                timed.stop();
                 if (served > 0 && !awaitNextRequest(client, in)) {
                     return;
                 }
                 client.setSoTimeout(config.readTimeoutMillis());
+                                timed.start(config.readTimeoutMillis());
 
                 HttpRequest request;
                 try {
@@ -240,7 +243,7 @@ public final class HttpServer implements AutoCloseable {
      * (and discard) whatever the client still sends, briefly, then close. nginx calls this
      * "lingering close".
      */
-    private static void lingeringClose(Socket client) {
+        private static void lingeringClose(Socket client) {
         try {
             client.shutdownOutput();
             client.setSoTimeout(LINGER_MILLIS);
@@ -248,7 +251,9 @@ public final class HttpServer implements AutoCloseable {
             byte[] sink = new byte[1024];
             int total = 0;
             int n;
-            while (total < MAX_LINGER_BYTES && (n = in.read(sink)) != -1) {
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+            while (total < MAX_LINGER_BYTES && System.nanoTime() - end < 0
+                    && (n = in.read(sink)) != -1) {
                 total += n;
             }
         } catch (IOException ignored) {
